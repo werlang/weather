@@ -474,11 +474,16 @@ severities:
 
 ### 7.2 In-Cycle Deduplication
 
-`evaluateHighRisksIn24hWindow` removes events with identical keys inside a
-single cycle (first occurrence wins). Because `FORECAST_ANALYSIS` keys exclude
-the period (`manhã`/`tarde`/`noite`), a city with the same forecast hazard in
-multiple periods on the same date emits one event per severity instead of
-repeating the city in the same batch.
+`evaluateHighRisksIn24hWindow` deduplicates events with identical keys inside a
+single cycle. For `FORECAST_ANALYSIS` events sharing the same key across
+multiple periods (`manhã`/`tarde`/`noite`) on the same date, the kept event
+merges all observed periods chronologically without duplicates into
+`Janela de 24h (DD/MM/AAAA, manhã, tarde, ...)` (preserving `forecastDate`) and
+keeps the most severe numeric reading for `details`/`triggerReason` (falling
+back to the first occurrence when readings are non-numeric, e.g. wind). Thus a
+city with the same forecast hazard across multiple periods on the same date
+emits one event per severity whose timeframe reflects every affected period. For
+non-forecast sources, the first occurrence wins.
 
 ### 7.3 Cross-Cycle Suppression
 
@@ -503,10 +508,11 @@ forecast dates produces one card per date without mixing dates:
 - `affectedCities` are merged without duplicates and sorted with `pt-BR`
   collation;
 - occurrence count becomes `aggregatedCount`;
-- for `FORECAST_ANALYSIS`, multiple periods on the same date collapse into
-  `Janela de 24h (DD/MM/AAAA, manhã, tarde, ...)` (preserving the date and
-  chronological period list); for other sources, multiple distinct timeframes
-  collapse to `Próximas 24h (N ocorrências)`;
+- for `FORECAST_ANALYSIS`, period labels from single-city deduplication (§7.2)
+  and across municipalities on the same date are preserved and merged
+  chronologically into `Janela de 24h (DD/MM/AAAA, manhã, tarde, ...)`; for
+  other sources, multiple distinct timeframes collapse to
+  `Próximas 24h (N ocorrências)`;
 - `triggerReason`/`details` are rewritten to describe the merged group
   (including the forecast date when present);
 - groups are **sorted by severity rank descending** (RED first), breaking ties

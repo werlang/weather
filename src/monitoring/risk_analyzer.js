@@ -276,7 +276,7 @@ export function parseForecastDate(dateStr) {
  * @param {string} [context.city] - Nome do município.
  * @param {string} [context.dateStr] - Data da previsão (DD/MM/YYYY).
  * @param {string} [context.periodKey] - Chave do período (manha/tarde/noite).
- * @returns {Array<{ type: string, severity: 'LOW' | 'MODERATE' | 'HIGH', detail: string, category: string, unknown?: boolean }>}
+ * @returns {Array<{ type: string, severity: 'LOW' | 'MODERATE' | 'HIGH', detail: string, category: string, severityScore?: number, unknown?: boolean }>}
  */
 export function analyzeForecastRisks(forecastDay, context = {}) {
     const risks = [];
@@ -294,6 +294,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Frio Extremo / Risco de Congelamento',
             severity: 'HIGH',
             category: 'temperatura',
+            severityScore: -tempMin,
             detail: `Temp. Mínima Extrema: ${tempMin}°C (${forecastDay.resumo || 'Frio crítico com risco de congelamento'})`
         });
     } else if (tempMin !== undefined && tempMin <= 4) {
@@ -301,6 +302,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Geada / Frio Típico de Inverno',
             severity: 'MODERATE',
             category: 'temperatura',
+            severityScore: -tempMin,
             detail: `Temp. Mínima: ${tempMin}°C (${forecastDay.resumo || 'Temperatura baixa típica'})`
         });
     } else if (tempMin !== undefined && tempMin <= 8) {
@@ -308,6 +310,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Aviso de Baixa Temperatura',
             severity: 'LOW',
             category: 'temperatura',
+            severityScore: -tempMin,
             detail: `Temp. Mínima: ${tempMin}°C`
         });
     }
@@ -318,6 +321,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Onda de Calor Extrema / Risco à Saúde',
             severity: 'HIGH',
             category: 'temperatura',
+            severityScore: tempMax,
             detail: `Temp. Máxima Extrema: ${tempMax}°C (Risco de estresse térmico em salas de aula)`
         });
     } else if (tempMax !== undefined && tempMax >= 34) {
@@ -325,6 +329,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Calor Intenso',
             severity: 'MODERATE',
             category: 'temperatura',
+            severityScore: tempMax,
             detail: `Temp. Máxima: ${tempMax}°C`
         });
     }
@@ -335,6 +340,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Emergência de Baixa Umidade do Ar',
             severity: 'HIGH',
             category: 'umidade',
+            severityScore: -humidityMin,
             detail: `Umidade Mínima Crítica: ${humidityMin}% (Suspensão de atividades físicas)`
         });
     } else if (humidityMin !== undefined && humidityMin <= 25) {
@@ -342,6 +348,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Aviso de Baixa Umidade Relativa do Ar',
             severity: 'MODERATE',
             category: 'umidade',
+            severityScore: -humidityMin,
             detail: `Umidade Mínima: ${humidityMin}%`
         });
     }
@@ -408,6 +415,7 @@ export function evaluateHighRisksIn24hWindow({
     const dcRank = SEVERITY_LEVELS[normalizeSeverityTier(defesaCivilMinSeverity)] ?? SEVERITY_LEVELS.ORANGE;
 
     const highRiskEvents = [];
+    const forecastSeverityScores = new WeakMap();
     const windowStart = now.getTime();
     const windowEnd = now.getTime() + (24 * 60 * 60 * 1000); // 24 horas
 
@@ -549,7 +557,7 @@ export function evaluateHighRisksIn24hWindow({
                             });
                             continue;
                         }
-                        highRiskEvents.push({
+                        const forecastEvent = {
                             source: 'FORECAST_ANALYSIS',
                             type: r.type,
                             category: r.category || getEventCategory({ type: r.type, details: r.detail }),
@@ -561,25 +569,42 @@ export function evaluateHighRisksIn24hWindow({
                             timeframe: `Janela de 24h (${dateStr}${periodSuffix})`,
                             details: `${r.detail} em ${cityName}`,
                             triggerReason: `Métrica da previsão meteorológica para ${cityName}: ${r.detail}`
-                        });
+                        };
+                        if (typeof r.severityScore === 'number') {
+                            forecastSeverityScores.set(forecastEvent, r.severityScore);
+                        }
+                        highRiskEvents.push(forecastEvent);
                     }
                 }
             }
         }
     }
 
-    // Remover duplicatas idênticas
-    const uniqueEvents = [];
-    const seenKeys = new Set();
+    // Remover duplicatas idênticas, agregando períodos e mantendo o pico mais severo em FORECAST_ANALYSIS
+    const uniqueEvents = new Map();
     for (const event of highRiskEvents) {
         const key = getRiskEventKey(event);
-        if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            uniqueEvents.push(event);
+        const kept = uniqueEvents.get(key);
+        if (!kept) {
+            uniqueEvents.set(key, event);
+            continue;
+        }
+        if (event.source === 'FORECAST_ANALYSIS') {
+            const forecastDate = resolveForecastDate(kept) || resolveForecastDate(event);
+            const periods = extractForecastPeriods([kept.timeframe, event.timeframe]);
+            kept.timeframe = formatForecastTimeframe(forecastDate, periods, kept.timeframe);
+
+            const keptScore = forecastSeverityScores.get(kept);
+            const candidateScore = forecastSeverityScores.get(event);
+            if (typeof candidateScore === 'number' && (keptScore === undefined || candidateScore > keptScore)) {
+                kept.details = event.details;
+                kept.triggerReason = event.triggerReason;
+                forecastSeverityScores.set(kept, candidateScore);
+            }
         }
     }
 
-    return uniqueEvents;
+    return [...uniqueEvents.values()];
 }
 
 const FORECAST_PERIOD_ORDER = ['manhã', 'tarde', 'noite'];
@@ -615,6 +640,22 @@ function extractForecastPeriods(timeframes) {
         }
     }
     return FORECAST_PERIOD_ORDER.filter(period => found.has(period));
+}
+
+/**
+ * Formats a `FORECAST_ANALYSIS` timeframe string from a forecast date and
+ * chronologically ordered period labels (`manhã`, `tarde`, `noite`).
+ *
+ * @param {string|null} forecastDate - Forecast date in DD/MM/YYYY format.
+ * @param {Array<string>} periods - Chronologically ordered period labels.
+ * @param {string} [fallback=''] - Fallback timeframe when `forecastDate` is unavailable.
+ * @returns {string} Formatted timeframe string.
+ */
+function formatForecastTimeframe(forecastDate, periods, fallback = '') {
+    if (!forecastDate) return fallback;
+    return periods.length > 0
+        ? `Janela de 24h (${forecastDate}, ${periods.join(', ')})`
+        : `Janela de 24h (${forecastDate})`;
 }
 
 /**
@@ -670,9 +711,7 @@ export function aggregateRiskEvents(events) {
                 timeframe = [...grouped._timeframes][0];
             } else if (forecastDate) {
                 const periods = extractForecastPeriods(grouped._timeframes);
-                timeframe = periods.length > 0
-                    ? `Janela de 24h (${forecastDate}, ${periods.join(', ')})`
-                    : `Janela de 24h (${forecastDate})`;
+                timeframe = formatForecastTimeframe(forecastDate, periods);
             } else {
                 timeframe = `Próximas 24h (${grouped._count} ocorrências)`;
             }

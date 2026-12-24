@@ -16,6 +16,7 @@ import {
   performRegionalRiskMonitoring
 } from '../../src/monitoring/monitor_service.js';
 import { analyzeForecastRisks, parseRadiusArg, getEventCategory, classifyInmetWarningCategory, getRiskEventKey } from '../../src/monitoring/risk_analyzer.js';
+import { WeatherTelegramBot } from '../../src/bot/telegram_bot.js';
 import { getSurroundingCities } from '../../src/clients/inmet_client.js';
 import { Sqlite } from '../../src/helpers/database_driver.js';
 import { getDatabase, saveSystemSetting, getSystemSetting } from '../../src/model/log_database.js';
@@ -721,6 +722,9 @@ describe('Forecast alert deduplication key and lifecycle', () => {
 
     assert.strictEqual(events.length, 1);
     assert.strictEqual(events[0].forecastDate, '24/12/2026');
+    assert.strictEqual(events[0].timeframe, 'Janela de 24h (24/12/2026, manhã, tarde, noite)');
+    assert.match(events[0].details, /42°C/);
+    assert.match(events[0].triggerReason, /42°C/);
     assert.strictEqual(
       getRiskEventKey(events[0]),
       'FORECAST_ANALYSIS|Onda de Calor Extrema / Risco à Saúde|Charqueadas|24/12/2026|RED'
@@ -761,6 +765,33 @@ describe('Forecast alert deduplication key and lifecycle', () => {
     const result = await dispatch(events, { dataComplete: true });
     assert.strictEqual(result.deliveredEvents.length, 1);
     assert.strictEqual(deliveries.length, 1);
+  });
+
+  it('merges all three periods and keeps the peak value in rendered formatHighRiskAlert for a single city', () => {
+    const now = new Date('2026-12-24T09:00:00Z'); // 06:00 BRT
+    const events = evaluateHighRisksIn24hWindow({
+      now,
+      inmetMinSeverity: 'RED',
+      defesaCivilMinSeverity: 'OFF',
+      regionalForecasts: [{
+        name: 'Charqueadas',
+        forecast: {
+          '24/12/2026': {
+            manha: { resumo: 'Ensolarado', temp_min: 24, temp_max: 40 },
+            tarde: { resumo: 'Ensolarado', temp_min: 26, temp_max: 43 },
+            noite: { resumo: 'Quente', temp_min: 25, temp_max: 41 }
+          }
+        }
+      }]
+    });
+
+    assert.strictEqual(events.length, 1);
+    assert.strictEqual(events[0].timeframe, 'Janela de 24h (24/12/2026, manhã, tarde, noite)');
+    assert.match(events[0].details, /43°C/);
+
+    const rendered = WeatherTelegramBot.formatHighRiskAlert(events, now);
+    assert.match(rendered, /Janela: Janela de 24h \(24\/12\/2026, manhã, tarde, noite\)/);
+    assert.match(rendered, /43°C/);
   });
 
   it('keeps distinct keys and delivers both when the same city has alerts on different dates', async () => {
