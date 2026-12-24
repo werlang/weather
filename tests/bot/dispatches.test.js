@@ -8,6 +8,7 @@ import { Sqlite } from '../../src/helpers/database_driver.js';
 import { getDatabase, getSystemSetting } from '../../src/model/log_database.js';
 import { TelegramBotClient } from '../../src/bot/telegram.js';
 import { WeatherTelegramBot } from '../../src/bot/telegram_bot.js';
+import { aggregateRiskEvents } from '../../src/monitoring/risk_analyzer.js';
 import {
     buildActiveAlertsKeyboard,
     buildAlertActionKeyboard,
@@ -555,5 +556,71 @@ describe('Telegram group as a dispatch mean', () => {
 
         assert.match(captured.edited, /❌ Não enviado: gateway down\./);
         assert.equal(emailService.sent.length, 1, 'a dead group must not abort the other means');
+    });
+});
+
+describe('forecast alert aggregation and formatting by date', () => {
+    const makeForecastEvent = ({ city, forecastDate, period, temp = 41, colorTier = 'RED', type = 'Onda de Calor Extrema / Risco à Saúde' }) => ({
+        source: 'FORECAST_ANALYSIS',
+        type,
+        category: 'temperatura',
+        severity: colorTier === 'RED' ? 'HIGH (Red Equivalent)' : 'MODERATE',
+        colorTier,
+        emoji: colorTier === 'RED' ? '🔴' : '🟠',
+        affectedCities: [city],
+        forecastDate,
+        timeframe: `Janela de 24h (${forecastDate}, ${period})`,
+        details: `Temp. Máxima Extrema: ${temp}°C em ${city}`,
+        triggerReason: `Métrica da previsão meteorológica para ${city}: Temp. Máxima Extrema: ${temp}°C`
+    });
+
+    it('splits forecast events from two different dates into two separate cards', () => {
+        const events = [
+            makeForecastEvent({ city: 'Charqueadas', forecastDate: '25/12/2026', period: 'manhã' }),
+            makeForecastEvent({ city: 'Charqueadas', forecastDate: '24/12/2026', period: 'tarde' })
+        ];
+
+        const aggregated = aggregateRiskEvents(events);
+        assert.equal(aggregated.length, 2);
+        assert.equal(aggregated[0].forecastDate, '24/12/2026');
+        assert.equal(aggregated[1].forecastDate, '25/12/2026');
+        assert.match(aggregated[0].timeframe, /24\/12\/2026/);
+        assert.match(aggregated[1].timeframe, /25\/12\/2026/);
+    });
+
+    it('merges same-date events across different periods into one card with sorted, deduplicated cities', () => {
+        const events = [
+            makeForecastEvent({ city: 'Triunfo', forecastDate: '24/12/2026', period: 'noite' }),
+            makeForecastEvent({ city: 'Charqueadas', forecastDate: '24/12/2026', period: 'manhã' }),
+            makeForecastEvent({ city: 'Charqueadas', forecastDate: '24/12/2026', period: 'tarde' }),
+            makeForecastEvent({ city: 'Eldorado do Sul', forecastDate: '24/12/2026', period: 'tarde' })
+        ];
+
+        const aggregated = aggregateRiskEvents(events);
+        assert.equal(aggregated.length, 1);
+        assert.deepEqual(aggregated[0].affectedCities, ['Charqueadas', 'Eldorado do Sul', 'Triunfo']);
+        assert.equal(aggregated[0].timeframe, 'Janela de 24h (24/12/2026, manhã, tarde, noite)');
+        assert.match(aggregated[0].triggerReason, /3 municípios em 24\/12\/2026 \(4 ocorrências\)/);
+    });
+
+    it('renders separate cards per date in formatHighRiskAlert without mixing dates', () => {
+        const events = [
+            makeForecastEvent({ city: 'Charqueadas', forecastDate: '24/12/2026', period: 'tarde' }),
+            makeForecastEvent({ city: 'Triunfo', forecastDate: '24/12/2026', period: 'noite' }),
+            makeForecastEvent({ city: 'São Jerônimo', forecastDate: '25/12/2026', period: 'manhã' })
+        ];
+
+        const text = WeatherTelegramBot.formatHighRiskAlert(events, new Date('2026-12-24T15:00:00Z'));
+        const numberedEntries = text.match(/^\d+\. /gm) || [];
+        assert.equal(numberedEntries.length, 2, 'must render one numbered card per forecast date');
+
+        const [firstCard, secondCard] = text.split(/\n━+\n|─{10,}/).filter(section => section.includes('Municípios Impactados:'));
+        assert.ok(firstCard && secondCard, 'both date cards must be present');
+        assert.match(firstCard, /Charqueadas, Triunfo/);
+        assert.match(firstCard, /24\/12\/2026, tarde, noite/);
+        assert.doesNotMatch(firstCard, /25\/12\/2026/);
+        assert.match(secondCard, /São Jerônimo/);
+        assert.match(secondCard, /25\/12\/2026, manhã/);
+        assert.doesNotMatch(secondCard, /24\/12\/2026/);
     });
 });

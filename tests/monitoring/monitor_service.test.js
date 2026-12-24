@@ -16,6 +16,7 @@ import {
   performRegionalRiskMonitoring
 } from '../../src/monitoring/monitor_service.js';
 import { analyzeForecastRisks, parseRadiusArg, getEventCategory, classifyInmetWarningCategory, getRiskEventKey } from '../../src/monitoring/risk_analyzer.js';
+import { WeatherTelegramBot } from '../../src/bot/telegram_bot.js';
 import { getSurroundingCities } from '../../src/clients/inmet_client.js';
 import { Sqlite } from '../../src/helpers/database_driver.js';
 import { getDatabase, saveSystemSetting, getSystemSetting } from '../../src/model/log_database.js';
@@ -693,6 +694,291 @@ describe('Alert dispatch state', () => {
     // A complete cycle without the event clears it, so it can alert again.
     await working([], { dataComplete: true });
     assert.deepStrictEqual(readPersistedKeys(), []);
+  });
+});
+
+describe('Forecast alert deduplication key and lifecycle', () => {
+  const resetDispatchedState = () => saveSystemSetting(ACTIVE_ALERT_KEYS_SETTING, '[]');
+  const readPersistedKeys = () => JSON.parse(getSystemSetting(ACTIVE_ALERT_KEYS_SETTING, '[]'));
+
+  it('dedupes same city and date across morning, afternoon, and night into one key and one delivered event', async () => {
+    resetDispatchedState();
+    const now = new Date('2026-12-24T09:00:00Z'); // 06:00 BRT
+    const events = evaluateHighRisksIn24hWindow({
+      now,
+      inmetMinSeverity: 'RED',
+      defesaCivilMinSeverity: 'OFF',
+      regionalForecasts: [{
+        name: 'Charqueadas',
+        forecast: {
+          '24/12/2026': {
+            manha: { resumo: 'Ensolarado', temp_min: 24, temp_max: 41 },
+            tarde: { resumo: 'Ensolarado', temp_min: 25, temp_max: 42 },
+            noite: { resumo: 'Quente', temp_min: 26, temp_max: 40 }
+          }
+        }
+      }]
+    });
+
+    assert.strictEqual(events.length, 1);
+    assert.strictEqual(events[0].forecastDate, '24/12/2026');
+    assert.strictEqual(events[0].timeframe, 'Janela de 24h (24/12/2026, manhã, tarde, noite)');
+    assert.match(events[0].details, /42°C/);
+    assert.match(events[0].triggerReason, /42°C/);
+    assert.strictEqual(
+      getRiskEventKey(events[0]),
+      'FORECAST_ANALYSIS|Onda de Calor Extrema / Risco à Saúde|Charqueadas|24/12/2026|RED'
+    );
+
+    const keyManha = getRiskEventKey({
+      source: 'FORECAST_ANALYSIS',
+      type: 'Onda de Calor Extrema / Risco à Saúde',
+      affectedCities: ['Charqueadas'],
+      forecastDate: '24/12/2026',
+      colorTier: 'RED',
+      timeframe: 'Janela de 24h (24/12/2026, manhã)'
+    });
+    const keyTarde = getRiskEventKey({
+      source: 'FORECAST_ANALYSIS',
+      type: 'Onda de Calor Extrema / Risco à Saúde',
+      affectedCities: ['Charqueadas'],
+      forecastDate: '24/12/2026',
+      colorTier: 'RED',
+      timeframe: 'Janela de 24h (24/12/2026, tarde)'
+    });
+    const keyNoite = getRiskEventKey({
+      source: 'FORECAST_ANALYSIS',
+      type: 'Onda de Calor Extrema / Risco à Saúde',
+      affectedCities: ['Charqueadas'],
+      forecastDate: '24/12/2026',
+      colorTier: 'RED',
+      timeframe: 'Janela de 24h (24/12/2026, noite)'
+    });
+    assert.strictEqual(keyManha, keyTarde);
+    assert.strictEqual(keyTarde, keyNoite);
+
+    const deliveries = [];
+    const dispatch = createAlertDispatcher(async batch => {
+      deliveries.push(batch);
+      return { sent: [{ chatId: '123', chunks: 1 }], failed: [] };
+    });
+    const result = await dispatch(events, { dataComplete: true });
+    assert.strictEqual(result.deliveredEvents.length, 1);
+    assert.strictEqual(deliveries.length, 1);
+  });
+
+  it('merges all three periods and keeps the peak value in rendered formatHighRiskAlert for a single city', () => {
+    const now = new Date('2026-12-24T09:00:00Z'); // 06:00 BRT
+    const events = evaluateHighRisksIn24hWindow({
+      now,
+      inmetMinSeverity: 'RED',
+      defesaCivilMinSeverity: 'OFF',
+      regionalForecasts: [{
+        name: 'Charqueadas',
+        forecast: {
+          '24/12/2026': {
+            manha: { resumo: 'Ensolarado', temp_min: 24, temp_max: 40 },
+            tarde: { resumo: 'Ensolarado', temp_min: 26, temp_max: 43 },
+            noite: { resumo: 'Quente', temp_min: 25, temp_max: 41 }
+          }
+        }
+      }]
+    });
+
+    assert.strictEqual(events.length, 1);
+    assert.strictEqual(events[0].timeframe, 'Janela de 24h (24/12/2026, manhã, tarde, noite)');
+    assert.match(events[0].details, /43°C/);
+
+    const rendered = WeatherTelegramBot.formatHighRiskAlert(events, now);
+    assert.match(rendered, /Janela: Janela de 24h \(24\/12\/2026, manhã, tarde, noite\)/);
+    assert.match(rendered, /43°C/);
+  });
+
+  it('keeps distinct keys and delivers both when the same city has alerts on different dates', async () => {
+    resetDispatchedState();
+    const now = new Date('2026-12-24T15:00:00Z'); // 12:00 BRT -> 24h window covers 24/12 and 25/12 morning
+    const events = evaluateHighRisksIn24hWindow({
+      now,
+      inmetMinSeverity: 'RED',
+      defesaCivilMinSeverity: 'OFF',
+      regionalForecasts: [{
+        name: 'Charqueadas',
+        forecast: {
+          '24/12/2026': { tarde: { resumo: 'Ensolarado', temp_min: 25, temp_max: 41 } },
+          '25/12/2026': { manha: { resumo: 'Ensolarado', temp_min: 24, temp_max: 40 } }
+        }
+      }]
+    });
+
+    assert.strictEqual(events.length, 2);
+    assert.deepStrictEqual(events.map(e => e.forecastDate), ['24/12/2026', '25/12/2026']);
+    assert.notStrictEqual(getRiskEventKey(events[0]), getRiskEventKey(events[1]));
+
+    const deliveries = [];
+    const dispatch = createAlertDispatcher(async batch => {
+      deliveries.push(batch);
+      return { sent: [{ chatId: '123', chunks: 1 }], failed: [] };
+    });
+    const result = await dispatch(events, { dataComplete: true });
+    assert.strictEqual(result.deliveredEvents.length, 2);
+    assert.strictEqual(deliveries.length, 1);
+  });
+
+  it('delivers distinct cities on the same date, including cities entering on a later cycle', async () => {
+    resetDispatchedState();
+    const now = new Date('2026-12-24T12:00:00Z');
+    const cycle1 = evaluateHighRisksIn24hWindow({
+      now,
+      inmetMinSeverity: 'RED',
+      defesaCivilMinSeverity: 'OFF',
+      regionalForecasts: [
+        { name: 'Charqueadas', forecast: { '24/12/2026': { tarde: { temp_max: 41 } } } },
+        { name: 'Triunfo', forecast: { '24/12/2026': { tarde: { temp_max: 40 } } } }
+      ]
+    });
+    assert.strictEqual(cycle1.length, 2);
+    assert.notStrictEqual(getRiskEventKey(cycle1[0]), getRiskEventKey(cycle1[1]));
+
+    const deliveries = [];
+    const dispatch = createAlertDispatcher(async batch => {
+      deliveries.push(batch);
+      return { sent: [{ chatId: '123', chunks: 1 }], failed: [] };
+    });
+    await dispatch(cycle1, { dataComplete: true });
+    assert.strictEqual(deliveries[0].length, 2);
+
+    // Later cycle adds a third city on the same date; only the new city is delivered.
+    const cycle2 = evaluateHighRisksIn24hWindow({
+      now,
+      inmetMinSeverity: 'RED',
+      defesaCivilMinSeverity: 'OFF',
+      regionalForecasts: [
+        { name: 'Charqueadas', forecast: { '24/12/2026': { noite: { temp_max: 41 } } } },
+        { name: 'Triunfo', forecast: { '24/12/2026': { noite: { temp_max: 40 } } } },
+        { name: 'São Jerônimo', forecast: { '24/12/2026': { noite: { temp_max: 41 } } } }
+      ]
+    });
+    const result2 = await dispatch(cycle2, { dataComplete: true });
+    assert.strictEqual(result2.deliveredEvents.length, 1);
+    assert.deepStrictEqual(result2.deliveredEvents[0].affectedCities, ['São Jerônimo']);
+  });
+
+  it('uses distinct keys for MODERATE and HIGH on the same city/date so escalation is delivered', async () => {
+    resetDispatchedState();
+    const moderateKey = getRiskEventKey({
+      source: 'FORECAST_ANALYSIS',
+      type: 'Evento Severo',
+      affectedCities: ['Charqueadas'],
+      forecastDate: '24/12/2026',
+      colorTier: 'ORANGE',
+      timeframe: 'Janela de 24h (24/12/2026, manhã)'
+    });
+    const highKey = getRiskEventKey({
+      source: 'FORECAST_ANALYSIS',
+      type: 'Evento Severo',
+      affectedCities: ['Charqueadas'],
+      forecastDate: '24/12/2026',
+      colorTier: 'RED',
+      timeframe: 'Janela de 24h (24/12/2026, tarde)'
+    });
+    assert.notStrictEqual(moderateKey, highKey);
+
+    const now = new Date('2026-12-24T09:00:00Z');
+    const events = evaluateHighRisksIn24hWindow({
+      now,
+      inmetMinSeverity: 'ORANGE',
+      defesaCivilMinSeverity: 'OFF',
+      regionalForecasts: [{
+        name: 'Charqueadas',
+        forecast: {
+          '24/12/2026': {
+            manha: { resumo: 'Quente', temp_max: 36 },
+            tarde: { resumo: 'Muito quente', temp_max: 41 }
+          }
+        }
+      }]
+    });
+    assert.strictEqual(events.length, 2);
+    assert.deepStrictEqual(events.map(e => e.colorTier), ['ORANGE', 'RED']);
+
+    const deliveries = [];
+    const dispatch = createAlertDispatcher(async batch => {
+      deliveries.push(batch);
+      return { sent: [{ chatId: '123', chunks: 1 }], failed: [] };
+    });
+    await dispatch([events[0]], { dataComplete: true });
+    const escalated = await dispatch(events, { dataComplete: true });
+    assert.strictEqual(escalated.deliveredEvents.length, 1);
+    assert.strictEqual(escalated.deliveredEvents[0].colorTier, 'RED');
+  });
+
+  it('suppresses same-date period transitions, delivers next date, and re-alerts after a complete clear', async () => {
+    resetDispatchedState();
+    const deliveries = [];
+    const dispatch = createAlertDispatcher(async batch => {
+      deliveries.push(batch);
+      return { sent: [{ chatId: '123', chunks: 1 }], failed: [] };
+    });
+
+    const heat24Manha = {
+      source: 'FORECAST_ANALYSIS',
+      type: 'Onda de Calor Extrema / Risco à Saúde',
+      colorTier: 'RED',
+      affectedCities: ['Charqueadas'],
+      forecastDate: '24/12/2026',
+      timeframe: 'Janela de 24h (24/12/2026, manhã)'
+    };
+    const heat24Tarde = {
+      ...heat24Manha,
+      timeframe: 'Janela de 24h (24/12/2026, tarde)'
+    };
+    const heat25Manha = {
+      ...heat24Manha,
+      forecastDate: '25/12/2026',
+      timeframe: 'Janela de 24h (25/12/2026, manhã)'
+    };
+
+    // 1. Deliver 24/12 morning
+    const r1 = await dispatch([heat24Manha], { dataComplete: true });
+    assert.strictEqual(r1.deliveredEvents.length, 1);
+
+    // 2. Next cycle only has 24/12 afternoon -> suppressed
+    const r2 = await dispatch([heat24Tarde], { dataComplete: true });
+    assert.strictEqual(r2.deliveredEvents.length, 0);
+    assert.strictEqual(r2.suppressedCount, 1);
+
+    // 3. Cycle with 25/12 -> delivered
+    const r3 = await dispatch([heat24Tarde, heat25Manha], { dataComplete: true });
+    assert.strictEqual(r3.deliveredEvents.length, 1);
+    assert.strictEqual(r3.deliveredEvents[0].forecastDate, '25/12/2026');
+
+    // 4. Incomplete cycle without X must NOT clear persisted keys
+    await dispatch([], { dataComplete: false });
+    assert.strictEqual(readPersistedKeys().length, 2);
+
+    // 5. Complete cycle without X clears keys
+    await dispatch([], { dataComplete: true });
+    assert.deepStrictEqual(readPersistedKeys(), []);
+
+    // 6. X returning on 24/12 re-alerts
+    const r6 = await dispatch([heat24Manha], { dataComplete: true });
+    assert.strictEqual(r6.deliveredEvents.length, 1);
+    assert.strictEqual(deliveries.length, 3);
+  });
+
+  it('preserves provider eventId keys (INMET/DC) and legacy fallback keys without forecastDate', () => {
+    assert.strictEqual(
+      getRiskEventKey({ source: 'INMET_OFFICIAL_WARNING', eventId: '28224', type: 'Tempestade', affectedCities: ['Charqueadas'] }),
+      'INMET_OFFICIAL_WARNING|28224'
+    );
+    assert.strictEqual(
+      getRiskEventKey({ source: 'DEFESA_CIVIL_RS', eventId: 'DCRS-00032|rio|RED', type: 'Elevação', affectedCities: ['Charqueadas'] }),
+      'DEFESA_CIVIL_RS|DCRS-00032|rio|RED'
+    );
+    assert.strictEqual(
+      getRiskEventKey({ source: 'FORECAST_ANALYSIS', type: 'Calor', affectedCities: ['Charqueadas'], timeframe: 'Janela de 24h (24/12/2026, tarde)' }),
+      'FORECAST_ANALYSIS|Calor|Charqueadas|Janela de 24h (24/12/2026, tarde)'
+    );
   });
 });
 

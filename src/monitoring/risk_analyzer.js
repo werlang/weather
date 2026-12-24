@@ -192,18 +192,36 @@ export function parseWarningDate(value) {
 
 /**
  * Builds a stable identity for one risk event across monitoring cycles.
- * Provider identifiers take precedence; otherwise the event's type, location,
- * and timeframe distinguish separate hazards without using changing readings.
+ * - Provider identifiers (`eventId`) take precedence (INMET / Defesa Civil RS).
+ * - Forecast-analysis events with an explicit `forecastDate` key on
+ *   `FORECAST_ANALYSIS|type|cities|forecastDate|colorTier`, so multiple periods
+ *   (`manhã`/`tarde`/`noite`) and cycles for the same city/date/severity dedupe
+ *   into one alert while distinct dates, distinct cities, and severity
+ *   escalations stay separate.
+ * - Remaining events without `eventId` or `forecastDate` fall back to
+ *   `source|type|cities|timeframe`.
  *
  * @param {object} event - Normalized risk event.
  * @returns {string} Stable event identity.
  */
 export function getRiskEventKey(event = {}) {
+    if (event.eventId) {
+        return [event.source || '', event.eventId].join('|');
+    }
     const cities = Array.isArray(event.affectedCities)
         ? event.affectedCities.join('|')
         : String(event.affectedCities || '');
+    if (event.source === 'FORECAST_ANALYSIS' && event.forecastDate) {
+        return [
+            event.source,
+            event.type || '',
+            cities,
+            event.forecastDate,
+            event.colorTier || event.severity || ''
+        ].join('|');
+    }
     const fallbackIdentity = [event.type || '', cities, event.timeframe || ''].join('|');
-    return [event.source || '', event.eventId || fallbackIdentity].join('|');
+    return [event.source || '', fallbackIdentity].join('|');
 }
 
 /**
@@ -258,7 +276,7 @@ export function parseForecastDate(dateStr) {
  * @param {string} [context.city] - Nome do município.
  * @param {string} [context.dateStr] - Data da previsão (DD/MM/YYYY).
  * @param {string} [context.periodKey] - Chave do período (manha/tarde/noite).
- * @returns {Array<{ type: string, severity: 'LOW' | 'MODERATE' | 'HIGH', detail: string, category: string, unknown?: boolean }>}
+ * @returns {Array<{ type: string, severity: 'LOW' | 'MODERATE' | 'HIGH', detail: string, category: string, severityScore?: number, unknown?: boolean }>}
  */
 export function analyzeForecastRisks(forecastDay, context = {}) {
     const risks = [];
@@ -276,6 +294,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Frio Extremo / Risco de Congelamento',
             severity: 'HIGH',
             category: 'temperatura',
+            severityScore: -tempMin,
             detail: `Temp. Mínima Extrema: ${tempMin}°C (${forecastDay.resumo || 'Frio crítico com risco de congelamento'})`
         });
     } else if (tempMin !== undefined && tempMin <= 4) {
@@ -283,6 +302,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Geada / Frio Típico de Inverno',
             severity: 'MODERATE',
             category: 'temperatura',
+            severityScore: -tempMin,
             detail: `Temp. Mínima: ${tempMin}°C (${forecastDay.resumo || 'Temperatura baixa típica'})`
         });
     } else if (tempMin !== undefined && tempMin <= 8) {
@@ -290,6 +310,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Aviso de Baixa Temperatura',
             severity: 'LOW',
             category: 'temperatura',
+            severityScore: -tempMin,
             detail: `Temp. Mínima: ${tempMin}°C`
         });
     }
@@ -300,6 +321,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Onda de Calor Extrema / Risco à Saúde',
             severity: 'HIGH',
             category: 'temperatura',
+            severityScore: tempMax,
             detail: `Temp. Máxima Extrema: ${tempMax}°C (Risco de estresse térmico em salas de aula)`
         });
     } else if (tempMax !== undefined && tempMax >= 34) {
@@ -307,6 +329,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Calor Intenso',
             severity: 'MODERATE',
             category: 'temperatura',
+            severityScore: tempMax,
             detail: `Temp. Máxima: ${tempMax}°C`
         });
     }
@@ -317,6 +340,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Emergência de Baixa Umidade do Ar',
             severity: 'HIGH',
             category: 'umidade',
+            severityScore: -humidityMin,
             detail: `Umidade Mínima Crítica: ${humidityMin}% (Suspensão de atividades físicas)`
         });
     } else if (humidityMin !== undefined && humidityMin <= 25) {
@@ -324,6 +348,7 @@ export function analyzeForecastRisks(forecastDay, context = {}) {
             type: 'Aviso de Baixa Umidade Relativa do Ar',
             severity: 'MODERATE',
             category: 'umidade',
+            severityScore: -humidityMin,
             detail: `Umidade Mínima: ${humidityMin}%`
         });
     }
@@ -390,6 +415,7 @@ export function evaluateHighRisksIn24hWindow({
     const dcRank = SEVERITY_LEVELS[normalizeSeverityTier(defesaCivilMinSeverity)] ?? SEVERITY_LEVELS.ORANGE;
 
     const highRiskEvents = [];
+    const forecastSeverityScores = new WeakMap();
     const windowStart = now.getTime();
     const windowEnd = now.getTime() + (24 * 60 * 60 * 1000); // 24 horas
 
@@ -524,13 +550,14 @@ export function evaluateHighRisksIn24hWindow({
                                 colorTier: 'UNKNOWN',
                                 emoji: '❓',
                                 affectedCities: [cityName],
+                                forecastDate: dateStr,
                                 timeframe: `Janela de 24h (${dateStr}${periodSuffix})`,
                                 details: `${r.detail} em ${cityName}`,
                                 triggerReason: `Resumo de previsão não reconhecido pelo vocabulário de análise para ${cityName} — revisar manualmente.`
                             });
                             continue;
                         }
-                        highRiskEvents.push({
+                        const forecastEvent = {
                             source: 'FORECAST_ANALYSIS',
                             type: r.type,
                             category: r.category || getEventCategory({ type: r.type, details: r.detail }),
@@ -538,51 +565,131 @@ export function evaluateHighRisksIn24hWindow({
                             colorTier: r.severity === 'HIGH' ? 'RED' : (r.severity === 'MODERATE' ? 'ORANGE' : 'YELLOW'),
                             emoji: r.severity === 'HIGH' ? '🔴' : (r.severity === 'MODERATE' ? '🟠' : '🟡'),
                             affectedCities: [cityName],
+                            forecastDate: dateStr,
                             timeframe: `Janela de 24h (${dateStr}${periodSuffix})`,
                             details: `${r.detail} em ${cityName}`,
                             triggerReason: `Métrica da previsão meteorológica para ${cityName}: ${r.detail}`
-                        });
+                        };
+                        if (typeof r.severityScore === 'number') {
+                            forecastSeverityScores.set(forecastEvent, r.severityScore);
+                        }
+                        highRiskEvents.push(forecastEvent);
                     }
                 }
             }
         }
     }
 
-    // Remover duplicatas idênticas
-    const uniqueEvents = [];
-    const seenKeys = new Set();
+    // Remover duplicatas idênticas, agregando períodos e mantendo o pico mais severo em FORECAST_ANALYSIS
+    const uniqueEvents = new Map();
     for (const event of highRiskEvents) {
         const key = getRiskEventKey(event);
-        if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            uniqueEvents.push(event);
+        const kept = uniqueEvents.get(key);
+        if (!kept) {
+            uniqueEvents.set(key, event);
+            continue;
+        }
+        if (event.source === 'FORECAST_ANALYSIS') {
+            const forecastDate = resolveForecastDate(kept) || resolveForecastDate(event);
+            const periods = extractForecastPeriods([kept.timeframe, event.timeframe]);
+            kept.timeframe = formatForecastTimeframe(forecastDate, periods, kept.timeframe);
+
+            const keptScore = forecastSeverityScores.get(kept);
+            const candidateScore = forecastSeverityScores.get(event);
+            if (typeof candidateScore === 'number' && (keptScore === undefined || candidateScore > keptScore)) {
+                kept.details = event.details;
+                kept.triggerReason = event.triggerReason;
+                forecastSeverityScores.set(kept, candidateScore);
+            }
         }
     }
 
-    return uniqueEvents;
+    return [...uniqueEvents.values()];
+}
+
+const FORECAST_PERIOD_ORDER = ['manhã', 'tarde', 'noite'];
+
+/**
+ * Resolves the DD/MM/YYYY forecast date for an event, preferring the explicit
+ * `forecastDate` field and falling back to the date embedded in `timeframe`
+ * for legacy `FORECAST_ANALYSIS` snapshots.
+ *
+ * @param {object} event - Normalized risk event.
+ * @returns {string|null} Forecast date in DD/MM/YYYY format, or null when absent.
+ */
+function resolveForecastDate(event = {}) {
+    if (event.forecastDate) return String(event.forecastDate).trim();
+    if (event.source !== 'FORECAST_ANALYSIS') return null;
+    const match = String(event.timeframe || '').match(/(\d{2}\/\d{2}\/\d{4})/);
+    return match ? match[1] : null;
 }
 
 /**
- * Groups high-risk events that share the same hazard type and severity tier,
- * merging their affected municipalities. This produces a compact, aggregated
- * report (e.g. one “Geada” entry for 18 cities instead of 18 separate lines)
- * while preserving the original event count for metrics.
+ * Extracts unique forecast period labels (`manhã`, `tarde`, `noite`) from a
+ * collection of timeframe strings, ordered chronologically.
+ *
+ * @param {Iterable<string>} timeframes - Raw timeframe strings.
+ * @returns {Array<string>} Ordered unique period labels.
+ */
+function extractForecastPeriods(timeframes) {
+    const found = new Set();
+    for (const tf of timeframes) {
+        const text = String(tf || '').toLowerCase();
+        for (const period of FORECAST_PERIOD_ORDER) {
+            if (text.includes(period)) found.add(period);
+        }
+    }
+    return FORECAST_PERIOD_ORDER.filter(period => found.has(period));
+}
+
+/**
+ * Formats a `FORECAST_ANALYSIS` timeframe string from a forecast date and
+ * chronologically ordered period labels (`manhã`, `tarde`, `noite`).
+ *
+ * @param {string|null} forecastDate - Forecast date in DD/MM/YYYY format.
+ * @param {Array<string>} periods - Chronologically ordered period labels.
+ * @param {string} [fallback=''] - Fallback timeframe when `forecastDate` is unavailable.
+ * @returns {string} Formatted timeframe string.
+ */
+function formatForecastTimeframe(forecastDate, periods, fallback = '') {
+    if (!forecastDate) return fallback;
+    return periods.length > 0
+        ? `Janela de 24h (${forecastDate}, ${periods.join(', ')})`
+        : `Janela de 24h (${forecastDate})`;
+}
+
+/**
+ * Groups high-risk events that share the same source, hazard type, and severity
+ * tier (plus `forecastDate` for `FORECAST_ANALYSIS` events), merging their
+ * affected municipalities. This produces one compact card per type/severity/date
+ * without mixing distinct forecast dates while preserving the original event
+ * count for metrics.
  *
  * @param {Array<object>} events - Normalized risk events.
- * @returns {Array<object>} Aggregated events, sorted by severity descending.
+ * @returns {Array<object>} Aggregated events, sorted by severity descending and forecast date ascending.
  */
 export function aggregateRiskEvents(events) {
     if (!Array.isArray(events) || events.length === 0) return [];
 
     const groups = new Map();
     for (const event of events) {
-        const key = `${event.source || 'UNKNOWN'}|${event.type}|${event.colorTier || event.severity}`;
+        const forecastDate = resolveForecastDate(event);
+        const keyParts = [
+            event.source || 'UNKNOWN',
+            event.type,
+            event.colorTier || event.severity
+        ];
+        if (forecastDate) keyParts.push(forecastDate);
+        const key = keyParts.join('|');
+
         if (!groups.has(key)) {
             groups.set(key, {
                 ...event,
+                ...(forecastDate ? { forecastDate } : {}),
                 affectedCities: [...(event.affectedCities || [])],
                 _count: 1,
                 _timeframes: new Set([event.timeframe]),
+                _forecastDate: forecastDate,
             });
         } else {
             const grouped = groups.get(key);
@@ -598,22 +705,45 @@ export function aggregateRiskEvents(events) {
         .map(grouped => {
             const cities = [...grouped.affectedCities].sort((a, b) => a.localeCompare(b, 'pt-BR'));
             const aggregated = grouped._count > 1;
-            const timeframe = grouped._timeframes.size === 1
-                ? [...grouped._timeframes][0]
-                : `Próximas 24h (${grouped._count} ocorrências)`;
-            const { _count, _timeframes, ...rest } = grouped;
+            const forecastDate = grouped._forecastDate;
+            let timeframe;
+            if (grouped._timeframes.size === 1) {
+                timeframe = [...grouped._timeframes][0];
+            } else if (forecastDate) {
+                const periods = extractForecastPeriods(grouped._timeframes);
+                timeframe = formatForecastTimeframe(forecastDate, periods);
+            } else {
+                timeframe = `Próximas 24h (${grouped._count} ocorrências)`;
+            }
+
+            const cityCountLabel = cities.length === 1 ? '1 município' : `${cities.length} municípios`;
+            const affectedSuffix = cities.length === 1 ? 'afetado' : 'afetados';
+            const { _count, _timeframes, _forecastDate, ...rest } = grouped;
             return {
                 ...rest,
                 affectedCities: cities,
                 timeframe,
                 triggerReason: aggregated
-                    ? `${rest.type} detectado em ${cities.length} municípios (${_count} ocorrências na janela)`
+                    ? (forecastDate
+                        ? `${rest.type} detectado em ${cityCountLabel} em ${forecastDate} (${_count} ocorrências)`
+                        : `${rest.type} detectado em ${cityCountLabel} (${_count} ocorrências na janela)`)
                     : rest.triggerReason,
                 details: aggregated
-                    ? `${rest.type} — ${cities.length} municípios afetados (ex.: ${rest.details})`
+                    ? (forecastDate
+                        ? `${rest.type} (${forecastDate}) — ${cityCountLabel} ${affectedSuffix} (ex.: ${rest.details})`
+                        : `${rest.type} — ${cityCountLabel} ${affectedSuffix} (ex.: ${rest.details})`)
                     : rest.details,
                 aggregatedCount: _count,
             };
         })
-        .sort((left, right) => (SEVERITY_LEVELS[right.colorTier] ?? 0) - (SEVERITY_LEVELS[left.colorTier] ?? 0));
+        .sort((left, right) => {
+            const severityDiff = (SEVERITY_LEVELS[right.colorTier] ?? 0) - (SEVERITY_LEVELS[left.colorTier] ?? 0);
+            if (severityDiff !== 0) return severityDiff;
+            const leftDate = parseForecastDate(left.forecastDate)?.getTime() ?? null;
+            const rightDate = parseForecastDate(right.forecastDate)?.getTime() ?? null;
+            if (leftDate !== null && rightDate !== null && leftDate !== rightDate) {
+                return leftDate - rightDate;
+            }
+            return 0;
+        });
 }

@@ -417,6 +417,7 @@ dispatcher, aggregator, formatter, and persistence layer):
   colorTier: 'RED' | 'ORANGE' | 'YELLOW',
   emoji: '🔴' | '🟠' | '🟡' | '⚪',
   affectedCities: ['<municipality names>'],
+  forecastDate: '<DD/MM/YYYY>',       // FORECAST_ANALYSIS only; omitted by other sources
   timeframe: '<display window>',
   details: '<measured/predicted evidence>',
   triggerReason: '<why the alert fired>'
@@ -449,16 +450,40 @@ Two distinct mechanisms operate at different stages — do not conflate them.
 
 ### 7.1 Event Identity — `getRiskEventKey`
 
-Identity = `source|eventId`, where `eventId` is the provider id
-(e.g. INMET `id_aviso`) when available, otherwise the fallback
-`type|affectedCities.join('|')|timeframe`. The fallback deliberately excludes
-volatile readings (mm, °C, m) so the same ongoing hazard keeps one identity
-across cycles.
+Event identity follows a three-branch rule so ongoing hazards keep a stable key
+across periods and cycles without collapsing distinct dates, cities, or
+severities:
+
+1. **Provider ID (`INMET_OFFICIAL_WARNING`, `DEFESA_CIVIL_RS`):**
+   `source|eventId`, where `eventId` is the provider identifier (e.g. INMET
+   `id_aviso` or Defesa Civil station/group/tier key).
+2. **Forecast analysis (`FORECAST_ANALYSIS` with `forecastDate`):**
+   `FORECAST_ANALYSIS|<type>|<affectedCities.join('|')>|<forecastDate>|<colorTier>`.
+   - Same city, **same date**, same severity across `manhã`/`tarde`/`noite` and
+     subsequent cycles → **same key** (at most one alert per city/date/severity
+     while the condition persists).
+   - Same city, **different date** → distinct keys (each date alerts).
+   - **Different city**, same date → distinct keys (new cities alert even when
+     entering in a later cycle).
+   - Same city/date, **different severity tier** (e.g. `ORANGE` → `RED`) →
+     distinct keys, so a morning `MODERATE` event never swallows an afternoon
+     `HIGH` escalation.
+3. **Fallback (no `eventId` and no `forecastDate`):**
+   `source|type|affectedCities.join('|')|timeframe`. Volatile readings (mm, °C,
+   m) are always excluded from keys.
 
 ### 7.2 In-Cycle Deduplication
 
-`evaluateHighRisksIn24hWindow` removes events with identical keys inside a
-single cycle (first occurrence wins).
+`evaluateHighRisksIn24hWindow` deduplicates events with identical keys inside a
+single cycle. For `FORECAST_ANALYSIS` events sharing the same key across
+multiple periods (`manhã`/`tarde`/`noite`) on the same date, the kept event
+merges all observed periods chronologically without duplicates into
+`Janela de 24h (DD/MM/AAAA, manhã, tarde, ...)` (preserving `forecastDate`) and
+keeps the most severe numeric reading for `details`/`triggerReason` (falling
+back to the first occurrence when readings are non-numeric, e.g. wind). Thus a
+city with the same forecast hazard across multiple periods on the same date
+emits one event per severity whose timeframe reflects every affected period. For
+non-forecast sources, the first occurrence wins.
 
 ### 7.3 Cross-Cycle Suppression
 
@@ -470,17 +495,28 @@ on 2026-11-04). The active key set is persisted in
 `system_settings.active_alert_keys`, so a process or container restart does
 **not** re-broadcast alerts that are still active (regression fixed on
 2026-09-24: a restart re-sent an active RED vendaval alert to every
-administrator).
+administrator). A condition that disappears on a complete cycle is cleared and
+re-alerts if it returns.
 
 ### 7.4 Presentation Aggregation — `aggregateRiskEvents`
 
-Before rendering, events are grouped by `source|type|colorTier`:
+Before rendering, events are grouped by `source|type|colorTier` — plus
+`forecastDate` for `FORECAST_ANALYSIS` events
+(`FORECAST_ANALYSIS|type|colorTier|forecastDate`), so a batch spanning two
+forecast dates produces one card per date without mixing dates:
 
-- `affectedCities` are merged and sorted with `pt-BR` collation;
+- `affectedCities` are merged without duplicates and sorted with `pt-BR`
+  collation;
 - occurrence count becomes `aggregatedCount`;
-- multiple distinct timeframes collapse to `Próximas 24h (N ocorrências)`;
-- `triggerReason`/`details` are rewritten to describe the merged group;
-- groups are **sorted by severity rank descending** (RED first).
+- for `FORECAST_ANALYSIS`, period labels from single-city deduplication (§7.2)
+  and across municipalities on the same date are preserved and merged
+  chronologically into `Janela de 24h (DD/MM/AAAA, manhã, tarde, ...)`; for
+  other sources, multiple distinct timeframes collapse to
+  `Próximas 24h (N ocorrências)`;
+- `triggerReason`/`details` are rewritten to describe the merged group
+  (including the forecast date when present);
+- groups are **sorted by severity rank descending** (RED first), breaking ties
+  by `forecastDate` ascending.
 
 Aggregation is presentation-only: metrics persist the raw event count.
 
